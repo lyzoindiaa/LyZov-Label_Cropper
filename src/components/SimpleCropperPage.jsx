@@ -4,13 +4,30 @@ import {
   Box,
   Button,
   Chip,
+  CircularProgress,
+  FormControlLabel,
   LinearProgress,
   Paper,
+  Switch,
   Typography,
 } from '@mui/material';
-import { UploadCloud, Download, RotateCcw, ShieldCheck, Plus } from 'lucide-react';
+import {
+  UploadCloud,
+  Download,
+  RotateCcw,
+  ShieldCheck,
+  Plus,
+  LayoutGrid,
+  Printer,
+} from 'lucide-react';
 import { AppContext } from '../context/AppContext';
-import { autoCropLabelsAndInvoices, mergePdfBlobs } from '../utils/pdfUtils';
+import {
+  arrangeLabelsA4FourUp,
+  autoCropLabelsAndInvoices,
+  mergePdfBlobs,
+  printPdfBlob,
+  renderPdfPagePreviewUrl,
+} from '../utils/pdfUtils';
 
 /**
  * Typography wrapper: MUI v9 no longer reads `fontWeight` / `color` as props on Typography,
@@ -33,9 +50,12 @@ export default function SimpleCropperPage() {
   const { theme } = useContext(AppContext);
   const isDark = theme === 'dark';
   const accent = isDark ? '#00c9ff' : '#0284c7';
+  const emerald = isDark ? '#00d68f' : '#00a86b';
 
   const fileInputRef = useRef(null);
   const activeUrlsRef = useRef([]);
+  const a4UrlRef = useRef(null);
+  const isMountedRef = useRef(true);
 
   const [status, setStatus] = useState('idle'); // 'idle' | 'processing' | 'done' | 'error'
   const [isDragging, setIsDragging] = useState(false);
@@ -44,17 +64,39 @@ export default function SimpleCropperPage() {
   const [errorMessage, setErrorMessage] = useState('');
   const [result, setResult] = useState(null);
 
+  // Optional 4-up A4 sheet state (shown when labelCount > 1)
+  const [a4CutLines, setA4CutLines] = useState(true);
+  const [a4Generating, setA4Generating] = useState(false);
+  const [a4Result, setA4Result] = useState(null);
+  const [a4Error, setA4Error] = useState('');
+
   // Revoke generated blob URLs to avoid leaking memory
   const revokeActiveUrls = () => {
     for (const url of activeUrlsRef.current) {
       try {
         URL.revokeObjectURL(url);
-      } catch {}
+      } catch {
+        // Ignore cleanup failure
+      }
     }
     activeUrlsRef.current = [];
+    if (a4UrlRef.current) {
+      try {
+        URL.revokeObjectURL(a4UrlRef.current);
+      } catch {
+        // Ignore cleanup failure
+      }
+      a4UrlRef.current = null;
+    }
   };
 
-  useEffect(() => () => revokeActiveUrls(), []);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      revokeActiveUrls();
+    };
+  }, []);
 
   const handleReset = () => {
     revokeActiveUrls();
@@ -63,7 +105,62 @@ export default function SimpleCropperPage() {
     setProgress({ current: 0, total: 0 });
     setErrorMessage('');
     setResult(null);
+    setA4Result(null);
+    setA4Error('');
+    setA4Generating(false);
     if (fileInputRef.current) fileInputRef.current.value = '';
+  };
+
+  const generateA4Sheet = async (labelsBlob, includeCutLines) => {
+    if (!labelsBlob) return;
+    setA4Generating(true);
+    setA4Error('');
+
+    try {
+      const arranged = await arrangeLabelsA4FourUp(labelsBlob, {
+        cutLines: includeCutLines,
+      });
+      const previewUrl = await renderPdfPagePreviewUrl(arranged.a4Blob, {
+        pageNumber: 1,
+        maxWidth: 480,
+      }).catch(() => null);
+
+      if (!isMountedRef.current) return;
+
+      if (a4UrlRef.current) {
+        try {
+          URL.revokeObjectURL(a4UrlRef.current);
+        } catch {
+          // Ignore cleanup failure
+        }
+      }
+      const nextUrl = URL.createObjectURL(arranged.a4Blob);
+      a4UrlRef.current = nextUrl;
+
+      setA4Result({
+        url: nextUrl,
+        blob: arranged.a4Blob,
+        pageCount: arranged.pageCount,
+        previewUrl,
+        cutLines: includeCutLines,
+      });
+    } catch (err) {
+      if (isMountedRef.current) {
+        setA4Error(err?.message || 'Could not arrange labels onto A4 pages.');
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setA4Generating(false);
+      }
+    }
+  };
+
+  const handleToggleCutLines = (event) => {
+    const checked = Boolean(event.target.checked);
+    setA4CutLines(checked);
+    if (a4Result && result?.labelsBlob) {
+      generateA4Sheet(result.labelsBlob, checked);
+    }
   };
 
   const processSelectedFiles = async (fileList) => {
@@ -81,6 +178,9 @@ export default function SimpleCropperPage() {
     setStatus('processing');
     setErrorMessage('');
     setResult(null);
+    setA4Result(null);
+    setA4Error('');
+    setA4Generating(false);
 
     const displayBase =
       files.length === 1
@@ -99,6 +199,8 @@ export default function SimpleCropperPage() {
         setProgress({ current: p.current, total: p.total })
       );
 
+      if (!isMountedRef.current) return;
+
       const labelsUrl = cropped.labelsBlob ? URL.createObjectURL(cropped.labelsBlob) : null;
       const invoicesUrl = cropped.invoicesBlob ? URL.createObjectURL(cropped.invoicesBlob) : null;
       if (labelsUrl) activeUrlsRef.current.push(labelsUrl);
@@ -113,8 +215,10 @@ export default function SimpleCropperPage() {
       setStatus('done');
     } catch (err) {
       console.error('Auto-crop failed:', err);
-      setStatus('error');
-      setErrorMessage(err?.message || 'Unable to process this PDF. Please check the file and try again.');
+      if (isMountedRef.current) {
+        setStatus('error');
+        setErrorMessage(err?.message || 'Unable to process this PDF. Please check the file and try again.');
+      }
     }
   };
 
@@ -490,6 +594,255 @@ export default function SimpleCropperPage() {
               </Button>
             )}
           </Box>
+
+          {/* Optional 4-Up A4 Sheet Layout (shown when multiple labels are cropped) */}
+          {result.labelsBlob && result.labelCount > 1 && (
+            <Box
+              sx={{
+                p: { xs: 2, sm: 2.5 },
+                mb: 2,
+                borderRadius: 2.5,
+                border: '1px solid',
+                borderColor: isDark ? 'rgba(0, 214, 143, 0.3)' : 'rgba(0, 168, 107, 0.25)',
+                bgcolor: isDark ? 'rgba(0, 214, 143, 0.05)' : 'rgba(0, 168, 107, 0.04)',
+              }}
+            >
+              <Box
+                sx={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'flex-start',
+                  justifyContent: 'space-between',
+                  gap: 1.5,
+                  mb: 1.5,
+                }}
+              >
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.15, minWidth: 0 }}>
+                  <Box
+                    sx={{
+                      width: 34,
+                      height: 34,
+                      borderRadius: 2,
+                      bgcolor: `${emerald}1f`,
+                      color: emerald,
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      flexShrink: 0,
+                    }}
+                  >
+                    <LayoutGrid size={18} />
+                  </Box>
+                  <Box sx={{ minWidth: 0 }}>
+                    <T variant="subtitle2" fontWeight={800}>
+                      A4 Sheet Option (4 Labels per Page)
+                    </T>
+                    <T variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+                      Arrange {result.labelCount} labels into a 2×2 A4 grid for regular A4 printers
+                    </T>
+                  </Box>
+                </Box>
+
+                <Chip
+                  size="small"
+                  label={`${Math.ceil(result.labelCount / 4)} A4 ${
+                    Math.ceil(result.labelCount / 4) === 1 ? 'page' : 'pages'
+                  }`}
+                  sx={{
+                    fontWeight: 800,
+                    fontSize: '0.72rem',
+                    bgcolor: `${emerald}20`,
+                    color: emerald,
+                    border: '1px solid',
+                    borderColor: `${emerald}40`,
+                  }}
+                />
+              </Box>
+
+              <Box
+                sx={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 1.25,
+                }}
+              >
+                <FormControlLabel
+                  control={
+                    <Switch
+                      size="small"
+                      checked={a4CutLines}
+                      disabled={a4Generating}
+                      onChange={handleToggleCutLines}
+                      sx={{
+                        '& .MuiSwitch-switchBase.Mui-checked': { color: emerald },
+                        '& .MuiSwitch-switchBase.Mui-checked + .MuiSwitch-track': {
+                          bgcolor: emerald,
+                        },
+                      }}
+                    />
+                  }
+                  label={
+                    <T variant="caption" fontWeight={700} color="text.primary">
+                      Include center cut lines (+)
+                    </T>
+                  }
+                  sx={{ m: 0 }}
+                />
+
+                {!a4Result && (
+                  <Button
+                    type="button"
+                    variant="contained"
+                    disabled={a4Generating}
+                    startIcon={
+                      a4Generating ? (
+                        <CircularProgress size={16} color="inherit" />
+                      ) : (
+                        <LayoutGrid size={16} />
+                      )
+                    }
+                    onClick={() => generateA4Sheet(result.labelsBlob, a4CutLines)}
+                    sx={{
+                      py: 1,
+                      px: 2.25,
+                      fontWeight: 800,
+                      fontSize: '0.86rem',
+                      textTransform: 'none',
+                      borderRadius: 2,
+                      color: '#081420',
+                      background: 'linear-gradient(135deg, #00c9ff 0%, #00d68f 100%)',
+                      '&:hover': {
+                        background: 'linear-gradient(135deg, #00b8eb 0%, #00c280 100%)',
+                      },
+                      '&.Mui-disabled': {
+                        color: '#081420',
+                        opacity: 0.78,
+                      },
+                    }}
+                  >
+                    {a4Generating ? 'Generating A4...' : 'Generate A4 (4-per-Page) PDF'}
+                  </Button>
+                )}
+              </Box>
+
+              {a4Error && (
+                <Alert severity="error" sx={{ mt: 1.5, borderRadius: 2 }}>
+                  {a4Error}
+                </Alert>
+              )}
+
+              {a4Result && (
+                <Box sx={{ mt: 2 }}>
+                  {a4Result.previewUrl && (
+                    <Box
+                      sx={{
+                        p: 1.75,
+                        mb: 1.75,
+                        textAlign: 'center',
+                        borderRadius: 2,
+                        border: '1px solid',
+                        borderColor: 'divider',
+                        bgcolor: isDark ? 'rgba(255, 255, 255, 0.03)' : 'rgba(15, 23, 42, 0.02)',
+                      }}
+                    >
+                      <T
+                        variant="caption"
+                        fontWeight={700}
+                        color="text.secondary"
+                        sx={{
+                          display: 'block',
+                          mb: 1,
+                          textTransform: 'uppercase',
+                          letterSpacing: 0.5,
+                        }}
+                      >
+                        A4 4-Up Sheet Preview (Page 1 of {a4Result.pageCount})
+                      </T>
+                      <Box
+                        component="img"
+                        src={a4Result.previewUrl}
+                        alt="Preview of 4 cropped shipping labels arranged on A4 page"
+                        sx={{
+                          display: 'block',
+                          mx: 'auto',
+                          maxWidth: '100%',
+                          height: 'auto',
+                          maxHeight: 340,
+                          objectFit: 'contain',
+                          bgcolor: '#ffffff',
+                          borderRadius: 1,
+                          border: '1px solid',
+                          borderColor: 'divider',
+                          boxShadow: '0 4px 14px rgba(0,0,0,0.2)',
+                        }}
+                      />
+                    </Box>
+                  )}
+
+                  <Box
+                    sx={{
+                      display: 'grid',
+                      gridTemplateColumns: { xs: '1fr', sm: '1fr 1fr' },
+                      gap: 1.25,
+                    }}
+                  >
+                    <Button
+                      type="button"
+                      variant="contained"
+                      disabled={a4Generating}
+                      startIcon={<Download size={17} />}
+                      onClick={() =>
+                        triggerDownload(a4Result.url, `${result.baseName}_labels_a4_4up.pdf`)
+                      }
+                      sx={{
+                        py: 1.2,
+                        fontWeight: 800,
+                        fontSize: '0.88rem',
+                        textTransform: 'none',
+                        borderRadius: 2,
+                        color: '#081420',
+                        background: 'linear-gradient(135deg, #00c9ff 0%, #00d68f 100%)',
+                        '&:hover': {
+                          background: 'linear-gradient(135deg, #00b8eb 0%, #00c280 100%)',
+                        },
+                        '&.Mui-disabled': {
+                          color: '#081420',
+                          opacity: 0.78,
+                        },
+                      }}
+                    >
+                      Download A4 4-Up PDF
+                    </Button>
+
+                    <Button
+                      type="button"
+                      variant="outlined"
+                      disabled={a4Generating}
+                      startIcon={<Printer size={17} />}
+                      onClick={() => printPdfBlob(a4Result.blob)}
+                      sx={{
+                        py: 1.2,
+                        fontWeight: 800,
+                        fontSize: '0.88rem',
+                        textTransform: 'none',
+                        borderRadius: 2,
+                        color: emerald,
+                        borderColor: emerald,
+                        '&:hover': {
+                          borderColor: emerald,
+                          bgcolor: `${emerald}16`,
+                        },
+                      }}
+                    >
+                      Print A4 Sheet
+                    </Button>
+                  </Box>
+                </Box>
+              )}
+            </Box>
+          )}
 
           <Button
             fullWidth

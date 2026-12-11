@@ -5,11 +5,13 @@ import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import {
   LABEL_PORTRAIT_SIZE,
   LABEL_LANDSCAPE_SIZE,
+  A4_PORTRAIT_SIZE,
   detectMarketplaceFromText,
   findInvoiceHeadingPosition,
   scanPixelBounds,
   cropPdfBlob,
   mergePdfBlobs,
+  arrangeLabelsA4FourUp,
 } from '../../src/utils/pdfUtils.js';
 
 describe('Simplified PDF Label & Invoice Cropper Helpers', () => {
@@ -197,5 +199,75 @@ describe('Simplified PDF Label & Invoice Cropper Helpers', () => {
     assert.strictEqual(cropped.length, 1);
     const loadedCropped = await PDFDocument.load(await cropped[0].blob.arrayBuffer());
     assert.strictEqual(loadedCropped.getPageCount(), 2);
+  });
+
+  it('arranges multiple cropped labels in a 2x2 A4 grid across pages and rejects invalid input', async () => {
+    await assert.rejects(() => arrangeLabelsA4FourUp(null), /invalid pdf input/i);
+
+    const labelsDoc = await PDFDocument.create();
+    const tags = ['Label-TL', 'Label-TR', 'Label-BL', 'Label-BR', 'Label-P2'];
+    for (let i = 0; i < tags.length; i++) {
+      const size = i === 1 ? LABEL_LANDSCAPE_SIZE : LABEL_PORTRAIT_SIZE;
+      const p = labelsDoc.addPage([size.width, size.height]);
+      p.drawText(tags[i], {
+        x: Math.round(size.width * 0.2),
+        y: Math.round(size.height * 0.5),
+        size: 14,
+        color: rgb(0, 0, 0),
+      });
+    }
+
+    const srcBytes = new Uint8Array(await labelsDoc.save());
+    const withLines = await arrangeLabelsA4FourUp(srcBytes, { cutLines: true });
+    const withoutLines = await arrangeLabelsA4FourUp(srcBytes, { cutLines: false });
+
+    assert.strictEqual(withLines.labelCount, 5);
+    assert.strictEqual(withLines.pageCount, 2);
+    assert.strictEqual(withoutLines.pageCount, 2);
+
+    const a4Bytes = new Uint8Array(await withLines.a4Blob.arrayBuffer());
+    const a4NoLinesBytes = new Uint8Array(await withoutLines.a4Blob.arrayBuffer());
+    assert.ok(
+      a4Bytes.length > a4NoLinesBytes.length,
+      'PDF with cut guide lines should contain the extra divider paths'
+    );
+
+    const loadedA4 = await PDFDocument.load(a4Bytes);
+    assert.strictEqual(loadedA4.getPageCount(), 2);
+    const p1Size = loadedA4.getPage(0).getSize();
+    assert.ok(Math.abs(p1Size.width - A4_PORTRAIT_SIZE.width) < 0.5);
+    assert.ok(Math.abs(p1Size.height - A4_PORTRAIT_SIZE.height) < 0.5);
+
+    const loadingTask = pdfjsLib.getDocument({ data: a4Bytes.slice(), disableWorker: true });
+    const pdfJsDoc = await loadingTask.promise;
+    try {
+      const page1 = await pdfJsDoc.getPage(1);
+      const tc1 = await page1.getTextContent();
+      const coords = {};
+      for (const item of tc1.items) {
+        if (item.str && item.str.startsWith('Label-')) {
+          coords[item.str] = { x: item.transform[4], y: item.transform[5] };
+        }
+      }
+
+      const midX = A4_PORTRAIT_SIZE.width / 2;
+      const midY = A4_PORTRAIT_SIZE.height / 2;
+      assert.ok(coords['Label-TL'].x < midX && coords['Label-TL'].y > midY, 'TL quadrant mismatch');
+      assert.ok(coords['Label-TR'].x > midX && coords['Label-TR'].y > midY, 'TR quadrant mismatch');
+      assert.ok(coords['Label-BL'].x < midX && coords['Label-BL'].y < midY, 'BL quadrant mismatch');
+      assert.ok(coords['Label-BR'].x > midX && coords['Label-BR'].y < midY, 'BR quadrant mismatch');
+
+      const page2 = await pdfJsDoc.getPage(2);
+      const tc2 = await page2.getTextContent();
+      const p2Item = tc2.items.find((it) => it.str === 'Label-P2');
+      assert.ok(p2Item);
+      assert.ok(
+        p2Item.transform[4] < midX && p2Item.transform[5] > midY,
+        '5th label should start in top-left quadrant of A4 page 2'
+      );
+    } finally {
+      await pdfJsDoc.cleanup?.();
+      await loadingTask.destroy().catch(() => {});
+    }
   });
 });

@@ -1,4 +1,4 @@
-import { PDFDocument, degrees } from 'pdf-lib';
+import { PDFDocument, degrees, rgb } from 'pdf-lib';
 import * as pdfjsLib from 'pdfjs-dist';
 
 // Configure PDF.js worker in browser environments using the bundled local worker
@@ -12,6 +12,7 @@ if (typeof window !== 'undefined' && pdfjsLib.GlobalWorkerOptions) {
 // Standard thermal label dimensions in PDF points (72 pt = 1 inch)
 export const LABEL_PORTRAIT_SIZE = { width: 216, height: 360 }; // 3 x 5 in
 export const LABEL_LANDSCAPE_SIZE = { width: 360, height: 216 }; // 5 x 3 in
+export const A4_PORTRAIT_SIZE = { width: 595.28, height: 841.89 }; // 210 x 297 mm
 
 const INVOICE_HEADING_REGEX = /\b(tax\s*invoice|bill\s*of\s*supply|cash\s*memo)\b/i;
 
@@ -348,27 +349,48 @@ function viewportBoundsToPdfBox(bounds, viewport) {
 }
 
 /**
- * Embeds a clipped region of srcPage into outDoc and draws it upright onto a target page.
- * Handles source page rotation (0, 90, 180, 270) accurately.
+ * Normalizes a File, Blob, ArrayBuffer, or Uint8Array PDF input into a Uint8Array.
+ *
+ * @param {File|Blob|ArrayBuffer|Uint8Array} fileInput
+ * @returns {Promise<Uint8Array>}
  */
-async function appendClippedSlice(outDoc, srcPage, pdfBox, options = {}) {
-  const embedded = await outDoc.embedPage(srcPage, pdfBox);
+async function readPdfBytes(fileInput) {
+  if (fileInput instanceof Uint8Array) return fileInput;
+  if (fileInput instanceof ArrayBuffer) return new Uint8Array(fileInput);
+  if (fileInput && typeof fileInput.arrayBuffer === 'function') {
+    return new Uint8Array(await fileInput.arrayBuffer());
+  }
+  throw new Error('Invalid PDF input provided.');
+}
+
+/**
+ * Draws an embedded PDF page inside a target rectangular box while preserving aspect ratio
+ * and compensating for source page rotation (0, 90, 180, 270).
+ *
+ * @param {import('pdf-lib').PDFPage} targetPage
+ * @param {import('pdf-lib').PDFPage} srcPage
+ * @param {import('pdf-lib').PDFEmbeddedPage} embedded
+ * @param {{ x?: number, y?: number, width: number, height: number, margin?: number, fitToTarget?: boolean }} box
+ */
+function drawEmbeddedInBox(targetPage, srcPage, embedded, box) {
   const rot = ((srcPage.getRotation()?.angle || 0) % 360 + 360) % 360;
   const visW = rot === 90 || rot === 270 ? embedded.height : embedded.width;
   const visH = rot === 90 || rot === 270 ? embedded.width : embedded.height;
 
-  const pageW = options.targetWidth || visW;
-  const pageH = options.targetHeight || visH;
-  const margin = options.margin ?? 0;
+  const margin = box.margin ?? 0;
+  const boxX = box.x ?? 0;
+  const boxY = box.y ?? 0;
+  const boxW = box.width ?? visW;
+  const boxH = box.height ?? visH;
 
-  const availW = Math.max(10, pageW - margin * 2);
-  const availH = Math.max(10, pageH - margin * 2);
-  const scale = options.fitToTarget ? Math.min(availW / visW, availH / visH) : 1;
+  const availW = Math.max(10, boxW - margin * 2);
+  const availH = Math.max(10, boxH - margin * 2);
+  const scale = box.fitToTarget ? Math.min(availW / visW, availH / visH) : 1;
 
   const drawnVisW = visW * scale;
   const drawnVisH = visH * scale;
-  const cx = (pageW - drawnVisW) / 2;
-  const cy = (pageH - drawnVisH) / 2;
+  const cx = boxX + (boxW - drawnVisW) / 2;
+  const cy = boxY + (boxH - drawnVisH) / 2;
 
   const drawOpts = {
     width: embedded.width * scale,
@@ -392,8 +414,31 @@ async function appendClippedSlice(outDoc, srcPage, pdfBox, options = {}) {
     drawOpts.y = cy;
   }
 
+  targetPage.drawPage(embedded, drawOpts);
+}
+
+/**
+ * Embeds a clipped region of srcPage into outDoc and draws it upright onto a target page.
+ * Handles source page rotation (0, 90, 180, 270) accurately.
+ */
+async function appendClippedSlice(outDoc, srcPage, pdfBox, options = {}) {
+  const embedded = await outDoc.embedPage(srcPage, pdfBox);
+  const rot = ((srcPage.getRotation()?.angle || 0) % 360 + 360) % 360;
+  const visW = rot === 90 || rot === 270 ? embedded.height : embedded.width;
+  const visH = rot === 90 || rot === 270 ? embedded.width : embedded.height;
+
+  const pageW = options.targetWidth || visW;
+  const pageH = options.targetHeight || visH;
+
   const outPage = outDoc.addPage([pageW, pageH]);
-  outPage.drawPage(embedded, drawOpts);
+  drawEmbeddedInBox(outPage, srcPage, embedded, {
+    x: 0,
+    y: 0,
+    width: pageW,
+    height: pageH,
+    margin: options.margin ?? 0,
+    fitToTarget: Boolean(options.fitToTarget),
+  });
 }
 
 /**
@@ -420,16 +465,7 @@ async function appendClippedSlice(outDoc, srcPage, pdfBox, options = {}) {
  * }>}
  */
 export async function autoCropLabelsAndInvoices(fileInput, onProgress) {
-  let rawBytes;
-  if (fileInput instanceof Uint8Array) {
-    rawBytes = fileInput;
-  } else if (fileInput instanceof ArrayBuffer) {
-    rawBytes = new Uint8Array(fileInput);
-  } else if (fileInput && typeof fileInput.arrayBuffer === 'function') {
-    rawBytes = new Uint8Array(await fileInput.arrayBuffer());
-  } else {
-    throw new Error('Invalid PDF input provided.');
-  }
+  const rawBytes = await readPdfBytes(fileInput);
 
   // Clone bytes because PDF.js transfers/detaches the underlying ArrayBuffer to the worker
   const pdfJsBytes = rawBytes.slice();
@@ -936,4 +972,147 @@ export function printPdfBlob(pdfBlob) {
   };
 
   document.body.appendChild(iframe);
+}
+
+/**
+ * Arranges a multi-page cropped labels PDF onto ISO A4 portrait sheets with
+ * up to 4 labels per page (2x2 quadrant grid: top-left, top-right, bottom-left, bottom-right).
+ * Uses vector PDF embedding so barcodes and typography stay crisp at print resolution.
+ *
+ * @param {File|Blob|ArrayBuffer|Uint8Array} labelsInput
+ * @param {{ cutLines?: boolean, outerMargin?: number, cellGap?: number }} [options]
+ * @returns {Promise<{ a4Blob: Blob, pageCount: number, labelCount: number }>}
+ */
+export async function arrangeLabelsA4FourUp(labelsInput, options = {}) {
+  const { cutLines = true } = options;
+  const outerMargin = Math.max(4, Math.min(48, Number(options.outerMargin ?? 16)));
+  const cellGap = Math.max(4, Math.min(40, Number(options.cellGap ?? 14)));
+
+  const rawBytes = await readPdfBytes(labelsInput);
+  const srcDoc = await PDFDocument.load(rawBytes);
+  const totalLabels = srcDoc.getPageCount();
+
+  if (totalLabels === 0) {
+    throw new Error('Cannot arrange an empty labels PDF onto A4 pages.');
+  }
+
+  const outDoc = await PDFDocument.create();
+  const pageW = A4_PORTRAIT_SIZE.width;
+  const pageH = A4_PORTRAIT_SIZE.height;
+  const midX = pageW / 2;
+  const midY = pageH / 2;
+  const halfGap = cellGap / 2;
+  const cellW = (pageW - outerMargin * 2 - cellGap) / 2;
+  const cellH = (pageH - outerMargin * 2 - cellGap) / 2;
+
+  // Reading order in PDF bottom-left coordinate space:
+  // Top-Left -> Top-Right -> Bottom-Left -> Bottom-Right
+  const slotOrigins = [
+    { x: outerMargin, y: midY + halfGap },
+    { x: midX + halfGap, y: midY + halfGap },
+    { x: outerMargin, y: outerMargin },
+    { x: midX + halfGap, y: outerMargin },
+  ];
+
+  const guideColor = rgb(0.55, 0.58, 0.62);
+  const linePad = Math.max(6, outerMargin * 0.5);
+
+  for (let start = 0; start < totalLabels; start += 4) {
+    const end = Math.min(start + 4, totalLabels);
+    const chunkPages = [];
+    for (let idx = start; idx < end; idx++) {
+      chunkPages.push(srcDoc.getPage(idx));
+    }
+
+    const embeddedChunk = await outDoc.embedPages(chunkPages);
+    const a4Page = outDoc.addPage([pageW, pageH]);
+
+    for (let slotIdx = 0; slotIdx < chunkPages.length; slotIdx++) {
+      drawEmbeddedInBox(a4Page, chunkPages[slotIdx], embeddedChunk[slotIdx], {
+        x: slotOrigins[slotIdx].x,
+        y: slotOrigins[slotIdx].y,
+        width: cellW,
+        height: cellH,
+        margin: 0,
+        fitToTarget: true,
+      });
+    }
+
+    if (cutLines) {
+      a4Page.drawLine({
+        start: { x: midX, y: linePad },
+        end: { x: midX, y: pageH - linePad },
+        thickness: 0.65,
+        color: guideColor,
+        dashArray: [5, 4],
+      });
+      a4Page.drawLine({
+        start: { x: linePad, y: midY },
+        end: { x: pageW - linePad, y: midY },
+        thickness: 0.65,
+        color: guideColor,
+        dashArray: [5, 4],
+      });
+    }
+
+    if (start > 0 && (start / 4) % 4 === 0) {
+      await new Promise((r) => setTimeout(r, 0));
+    }
+  }
+
+  const a4Bytes = await outDoc.save();
+  return {
+    a4Blob: new Blob([a4Bytes], { type: 'application/pdf' }),
+    pageCount: outDoc.getPageCount(),
+    labelCount: totalLabels,
+  };
+}
+
+/**
+ * Renders a single page of a PDF blob into a PNG data URL for in-browser preview.
+ *
+ * @param {File|Blob|ArrayBuffer|Uint8Array} pdfInput
+ * @param {{ pageNumber?: number, maxWidth?: number }} [options]
+ * @returns {Promise<string | null>}
+ */
+export async function renderPdfPagePreviewUrl(pdfInput, options = {}) {
+  if (typeof document === 'undefined') return null;
+
+  const rawBytes = await readPdfBytes(pdfInput);
+  const pdfJsBytes = rawBytes.slice();
+  const loadingTask = pdfjsLib.getDocument({
+    data: pdfJsBytes,
+    disableWorker: typeof window === 'undefined',
+    cMapUrl: `https://unpkg.com/pdfjs-dist@${pdfjsLib.version}/cmaps/`,
+    cMapPacked: true,
+    standardFontDataUrl: `https://unpkg.com/pdfjs-dist@${pdfjsLib.version}/standard_fonts/`,
+  });
+
+  let pdfDoc = null;
+  let page = null;
+  try {
+    pdfDoc = await loadingTask.promise;
+    const requestedPage = Number(options.pageNumber || 1);
+    const safePage = Math.max(1, Math.min(pdfDoc.numPages, requestedPage));
+    page = await pdfDoc.getPage(safePage);
+
+    const baseVp = page.getViewport({ scale: 1 });
+    const targetMaxW = Number(options.maxWidth || 520);
+    const scale = Math.max(0.5, Math.min(2.5, targetMaxW / baseVp.width));
+    const viewport = page.getViewport({ scale });
+
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.floor(viewport.width));
+    canvas.height = Math.max(1, Math.floor(viewport.height));
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    await page.render({ canvasContext: ctx, viewport }).promise;
+    return canvas.toDataURL('image/png');
+  } finally {
+    page?.cleanup?.();
+    await pdfDoc?.cleanup?.();
+    await loadingTask.destroy().catch(() => {});
+  }
 }
