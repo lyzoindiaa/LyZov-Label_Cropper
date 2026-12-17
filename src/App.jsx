@@ -361,10 +361,10 @@ function MainContent() {
             </Box>
           ) : (
             <Box sx={{ display: 'flex', alignItems: 'center', gap: { xs: 0.6, sm: 1 }, flexWrap: 'nowrap' }}>
-              <Tooltip title="You can crop up to 5 labels today for free without signing in!">
+              <Tooltip title={`You can crop up to ${GUEST_DAILY_LIMIT || 100} labels today for free without signing in!`}>
                 <Chip
                   icon={<Sparkles size={12} color="#00c9ff" />}
-                  label={`Guest: ${Math.max(0, (GUEST_DAILY_LIMIT || 5) - (guestUsage?.count || 0))}/5 free`}
+                  label={`Guest: ${Math.max(0, (GUEST_DAILY_LIMIT || 100) - (guestUsage?.count || 0))}/${GUEST_DAILY_LIMIT || 100} free`}
                   size="small"
                   sx={{
                     bgcolor: 'rgba(0, 201, 255, 0.1)',

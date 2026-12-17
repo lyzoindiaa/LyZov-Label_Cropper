@@ -223,7 +223,7 @@ export default function CropperAuthModal({
             <Typography variant="subtitle1" fontWeight={800} sx={{ letterSpacing: '-0.3px', lineHeight: 1.25 }}>
               {mode === 'auth'
                 ? tab === 1
-                  ? '🎉 5 Free Crops Used Today!'
+                  ? '🎉 100 Free Crops Used Today!'
                   : 'Sign In to LyZov'
                 : '30-Day Free Trial Expired'}
             </Typography>

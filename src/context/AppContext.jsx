@@ -127,7 +127,7 @@ export const AppProvider = ({ children }) => {
   }, [theme]);
 
   // Guest Mode & Daily Usage Tracking (from cropper-plan.md)
-  const GUEST_DAILY_LIMIT = 5;
+  const GUEST_DAILY_LIMIT = 100;
 
   const getGuestUsage = () => {
     try {
@@ -226,7 +226,7 @@ export const AppProvider = ({ children }) => {
       const expired = current.plan === 'trial' && current.trialEndsAt && new Date(current.trialEndsAt) < new Date();
       if (!expired) return true; // Active 30-day free trial -> UNLIMITED access!
 
-      // Expired trial fallback to 5 free daily crops
+      // Expired trial fallback to 100 free daily crops
       const usage = getGuestUsage();
       if (usage.count + countToCrop > GUEST_DAILY_LIMIT) {
         setAuthModalMode('paywall');
@@ -237,7 +237,7 @@ export const AppProvider = ({ children }) => {
       return true;
     }
 
-    // Guest mode: check if they exceeded the 5 free daily crops
+    // Guest mode: check if they exceeded the 100 free daily crops
     const usage = getGuestUsage();
     if (usage.count + countToCrop > GUEST_DAILY_LIMIT) {
       setAuthModalMode('auth');
